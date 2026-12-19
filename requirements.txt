@@ -5,6 +5,7 @@ scikit-learn
 scipy
 tqdm
 matplotlib
+# baselines only (official implementations, fetched into repos/ by baselines_official.ipynb)
 hydra-core
 omegaconf
 easydict

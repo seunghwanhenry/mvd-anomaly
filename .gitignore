@@ -216,3 +216,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---- this project ----
+# datasets are not redistributed (prepare them with scripts/prepare_data.py)
+data/*
+!data/README.md
+*.zip
+swat/
+# raw per-run outputs and checkpoints (the collected per-run tables are in results/)
+results_rev/
+results_gpu/
+repos/
+checkpoints*/
+logs/
+*.npz
