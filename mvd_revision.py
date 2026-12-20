@@ -1,15 +1,6 @@
-"""Experiment code for "Residual Dispersion as a Label-Free Second Score for Unsupervised Anomaly Detection in
-Drifting Multi-Sensor Streams" (H. Kim, S. Song; submitted to Applied Intelligence).
-
-Sections 0-7: reconstruction pipeline (FC autoencoder with RevIN, optional masked training, offline training,
-calibration, online stage). The revision part adds point-wise calibration, alarm statistics, the masked-view
-disagreement (MVD) controls (campaigns SMD, MSL, SMAP, SMD_shift) and the residual-dispersion detector
-(run_experiment_disp; campaigns DISP_SMD, DISP_MSL, DISP_SMAP, DISP_shift, DISP_GAS, DISP_GAS_NH3, DISP_SWaT51).
-
-Run from the repository root (data/ must be prepared with scripts/prepare_data.py):
-    python mvd_revision.py --campaign DISP_SMD DISP_MSL DISP_SMAP DISP_shift DISP_GAS DISP_GAS_NH3 DISP_SWaT51
-    python mvd_revision.py --campaign SMD MSL SMAP          # MVD and its controls (Fig. 3, Table 5)
-Results: one JSON per run in results_rev/<campaign>/; check_and_collect() writes results_rev/runs_<campaign>.csv.
+"""MVD revision code (Applied Intelligence resubmission).
+Sections 0-7 are the original experiment code (mvd_experiments.ipynb), unchanged except two new Config fields.
+The revision code follows; run campaigns with:  python mvd_revision.py --campaign SMD MSL SMAP [--worker K N]
 """
 # --- 0. environment -----------------------------------------------------------------------------
 # pip install torch numpy pandas scikit-learn tqdm matplotlib   # uncomment on first use
@@ -983,7 +974,8 @@ def run_campaign_disp(name, worker=None, log=None):
     print(f"{name}: {done}/{len(cfgs)} trained models evaluated, {failed} failed")
 
 
-def check_and_collect(names=("MSL", "SMAP", "SMD", "SMD_shift", "DISP_MSL", "DISP_SMAP", "DISP_SMD", "DISP_shift", "DISP_GAS", "DISP_GAS_NH3", "DISP_SWaT51")):
+def check_and_collect(names=("MSL", "SMAP", "SMD", "SMD_shift", "DISP_MSL", "DISP_SMAP", "DISP_SMD", "DISP_shift", "DISP_GAS", "DISP_GAS_NH3", "DISP_SWaT51",
+                            "DISP2_MSL", "DISP2_SMAP", "DISP2_SMD", "DISP2_shift", "DISP2_GAS", "DISP2_GAS_NH3", "DISP2_SWaT51")):
     """Remove result files cut short by a crash, then write results_rev/runs_<name>.csv for every campaign folder present."""
     bad = 0
     for f in glob.glob(f"{ROOT}/{REV}/*/*.json"):
@@ -994,9 +986,173 @@ def check_and_collect(names=("MSL", "SMAP", "SMD", "SMD_shift", "DISP_MSL", "DIS
         if os.path.isdir(f"{ROOT}/{REV}/{nm}"): collect(nm)
 
 
+# --- Revision 2 (second review): causal window-end scores, residual summaries, update-rule control ----------------
+# Each score belongs to the time T at which its window ends (T >= L-1); nothing is back-filled to t < L-1.
+# Calibration slices: D_val = held-out last max(10%, L+20) training points; D_cal = last max(10%, L+20) points of D_fit.
+# Each slice contributes the windows that lie entirely inside it, one score per window end (no context from before it).
+DISP2_MODES = ("noTTA", "gate_s", "gate_sd", "gate_d")
+SUM_KEYS = ("a", "s", "d", "mx", "top1")
+
+
+def resid_summaries(model, xb):
+    """Squared residual e (B, L, C) of one unmasked reconstruction -> summaries of each window, at its end:
+    a = channel mean at the last step, s = window mean, d = SD over the L*C entries (Eq. 4), mx = maximum,
+    top1 = mean of the largest ceil(1%) entries."""
+    e = (xb - model(xb, None)) ** 2
+    ef = e.flatten(1); k = max(1, math.ceil(0.01 * ef.shape[1]))
+    return {"a": e[:, -1, :].mean(1), "s": ef.mean(1), "d": ef.std(1), "mx": ef.max(1).values,
+            "top1": ef.topk(k, dim=1).values.mean(1)}
+
+
+@torch.no_grad()
+def slice_summaries(model, x, L, bs=1024):
+    W = make_windows(x.to(DEVICE), L, 1); acc = collections.defaultdict(list)
+    for i in range(0, W.shape[0], bs):
+        for k, v in resid_summaries(model, W[i:i + bs]).items(): acc[k].append(v)
+    return {k: torch.cat(v) for k, v in acc.items()}
+
+
+def online_disp2(model, x_test, y_test, cfg, cal, mode):
+    """Online stage on window ends. mode: noTTA | gate_s (s <= tau0) | gate_sd (s <= tau0 and d <= d_thr) |
+    gate_d (s <= tau_k and d <= d_thr, tau_k = Q(B_{k-1}); B_k = B_{k-1} + {s_i : d_i <= d_thr})."""
+    x_test = x_test.to(DEVICE); L = cfg.L
+    W = make_windows(x_test, L, 1); N = W.shape[0]
+    lab = np.asarray(y_test).astype(np.int64)
+    Wlab = make_windows(torch.as_tensor(lab, dtype=torch.float32).unsqueeze(1), L, 1).squeeze(-1)
+    wa = (Wlab.max(1).values > 0).numpy()                                   # EVALUATION ONLY: window holds an anomalous point
+    params = model.final_layer_params() if cfg.adapt_scope == "last" else list(model.parameters())
+    opt = (torch.optim.Adam if cfg.online_opt == "adam" else torch.optim.SGD)(params, lr=cfg.lr_online)
+    for p in model.parameters(): p.requires_grad_(False)
+    for p in params: p.requires_grad_(True)
+    tau0, d_thr, K, qq = cal["tau0"], cal["d_thr"], cfg.buf_size, cfg.tau_quantile
+
+    class Ring:
+        def __init__(self, init):
+            self.b = torch.empty(K, device=DEVICE); init = init[-K:].to(DEVICE)
+            self.b[:len(init)] = init; self.n = len(init); self.p = self.n % K
+        def q(self): return torch.quantile(self.b[:self.n], qq)
+        def add(self, v):
+            k = v.numel()
+            if k: self.b[(self.p + torch.arange(k, device=DEVICE)) % K] = v; self.p = (self.p + k) % K; self.n = min(K, self.n + k)
+
+    ring = Ring(cal["s"])
+    keep = {k: torch.zeros(N, device=DEVICE) for k in SUM_KEYS}
+    q_all = torch.zeros(N, dtype=torch.bool, device=DEVICE); tau_all = torch.zeros(N, device=DEVICE)
+    n_updates = 0; t0 = time.time()
+    for i in range(0, N, cfg.batch):
+        xb = W[i:i + cfg.batch]; B = xb.shape[0]
+        tau = ring.q() if mode == "gate_d" else torch.tensor(tau0, device=DEVICE)
+        with torch.no_grad(): o = resid_summaries(model, xb)
+        for k in SUM_KEYS: keep[k][i:i + B] = o[k]
+        keep_d = o["d"] <= d_thr
+        if mode == "gate_d":    q = (o["s"] <= tau) & keep_d
+        elif mode == "gate_sd": q = (o["s"] <= tau0) & keep_d
+        elif mode == "gate_s":  q = o["s"] <= tau0
+        else:                   q = torch.zeros(B, dtype=torch.bool, device=DEVICE)
+        q_all[i:i + B] = q; tau_all[i:i + B] = tau
+        if mode != "noTTA" and bool(q.any()):
+            loss = online_loss(xb, model(xb, None), q.float()); opt.zero_grad(set_to_none=True); loss.backward(); opt.step(); n_updates += 1
+        if mode == "gate_d": ring.add(o["s"][keep_d])
+    if DEVICE.type == "cuda": torch.cuda.synchronize()
+    ms = 1000 * (time.time() - t0) / max(1, N)
+    for p in model.parameters(): p.requires_grad_(True)
+    sc = {k: v.cpu().numpy() for k, v in keep.items()}; sel = q_all.cpu().numpy(); tau_w = tau_all.cpu().numpy(); nrm = ~wa
+    st = {"n_windows": int(N), "n_selected": int(sel.sum()), "n_updates": n_updates, "n_anomalous_windows": int(wa.sum()),
+          "n_anomalous_selected": int((sel & wa).sum()),
+          "anomaly_leak_rate": float((sel & wa).sum() / wa.sum()) if wa.sum() else float("nan"),
+          "normal_kept_rate": float((sel & nrm).sum() / max(1, nrm.sum())),
+          "update_precision": float((sel & nrm).sum() / sel.sum()) if sel.sum() else float("nan"), "ms_per_window": ms}
+    segs = np.array_split(np.arange(N), cfg.segments)
+    st["sel_fpr_last3"] = float(np.mean([((sc["s"][ix] > tau_w[ix]) & nrm[ix]).sum() / max(1, nrm[ix].sum()) for ix in segs[-3:]]))
+    return sc, sel, st
+
+
+def run_experiment_disp2(cfg, out_dir, log=print):
+    """Train ONE plain model, calibrate on D_val and D_cal window ends, evaluate every online mode from a copy."""
+    import copy
+    torch.manual_seed(cfg.seed); np.random.seed(cfg.seed)
+    loader = load_smd if cfg.dataset == "smd" else load_npy
+    tr, te, lb = loader(cfg.data_root, cfg.train_entity)
+    if cfg.test_entity and cfg.test_entity != cfg.train_entity: _, te, lb = loader(cfg.data_root, cfg.test_entity)
+    if cfg.drop_head > 0: tr = tr[cfg.drop_head:]
+    if cfg.global_norm:
+        mu_g, sd_g = tr.mean(0, keepdims=True), tr.std(0, keepdims=True); sd_g = np.where(sd_g < 1e-6, 1.0, sd_g)
+        tr = ((tr - mu_g) / sd_g).astype(np.float32); te = ((te - mu_g) / sd_g).astype(np.float32)
+    C = tr.shape[1]; n_val = max(int(len(tr) * cfg.val_frac), cfg.L + 20)
+    if len(tr) - n_val >= cfg.L + 20: x_tr, x_val = torch.as_tensor(tr[:-n_val]), torch.as_tensor(tr[-n_val:])
+    else: x_tr, x_val = torch.as_tensor(tr), torch.as_tensor(tr[-(cfg.L + 20):])
+    model = MTTA(cfg.L, C, cfg.hidden, cfg.latent, bool(cfg.revin), bool(cfg.mask)).to(DEVICE)
+    t0 = time.time(); train_offline(model, x_tr, cfg, log=None); train_time = time.time() - t0
+    n_in = max(int(len(x_tr) * cfg.val_frac), cfg.L + 20)
+    cal, cal_in = slice_summaries(model, x_val, cfg.L), slice_summaries(model, x_tr[-n_in:], cfg.L)
+    qq, lam = cfg.tau_quantile, cfg.alarm_lam
+    tau0 = torch.quantile(cal["s"], qq).item(); d_thr = max(torch.quantile(cal["d"], cfg.unc_quantile).item(), 1e-12)
+    fz = lambda o: o["a"] / tau0 + lam * o["d"] / d_thr
+    thr_val, thr_cal = torch.quantile(fz(cal), qq).item(), torch.quantile(fz(cal_in), qq).item()
+    te_name = cfg.test_entity or cfg.train_entity
+    lab_end = np.asarray(lb).astype(np.int64)[cfg.L - 1:]
+    for mode in DISP2_MODES:
+        stem = f"{cfg.tag}_{mode}__{cfg.train_entity}__{te_name}__s{cfg.seed}"
+        sc, sel, st = online_disp2(copy.deepcopy(model), torch.as_tensor(te), lb, cfg, {"s": cal["s"], "tau0": tau0, "d_thr": d_thr}, mode)
+        f = sc["a"] / tau0 + lam * sc["d"] / d_thr
+        r = {**asdict(cfg), "tag": f"{cfg.tag}_{mode}", "mode": mode, "test_entity": te_name, "C": C,
+             "n_train": int(len(x_tr)), "n_val": int(len(x_val)), "n_cal": int(n_in), "n_val_windows": int(cal["s"].numel()),
+             "n_cal_windows": int(cal_in["s"].numel()), "train_time_s": train_time, "tau0": tau0, "d_thr": d_thr,
+             "thr_f_val": thr_val, "thr_f_cal": thr_cal, "n_points_eval": int(len(lab_end)),
+             "anomaly_ratio": float(lab_end.mean()), "f1_allpos": float(2 * lab_end.mean() / (1 + lab_end.mean())), **st}
+        if 0 < lab_end.sum() < len(lab_end):
+            r.update(alarm_metrics(f, lab_end, thr_cal, "fd_in_"))
+            r.update(alarm_metrics(f, lab_end, thr_val, "fd_val_", with_curve=False))
+            if mode == "noTTA":
+                for k in SUM_KEYS:
+                    r[f"{k}_auroc"] = float(roc_auc_score(lab_end, sc[k])); r[f"{k}_auprc"] = float(average_precision_score(lab_end, sc[k]))
+        arrays = {"lab": lab_end.astype(np.uint8), "q": sel.astype(np.uint8), "tau0": np.float64(tau0), "d_thr": np.float64(d_thr),
+                  **{k: sc[k].astype(np.float32) for k in (SUM_KEYS if mode == "noTTA" else ("a", "s", "d"))}}
+        if mode == "noTTA":
+            arrays.update({f"val_{k}": v.cpu().numpy().astype(np.float32) for k, v in cal.items()})
+            arrays.update({f"cal_{k}": v.cpu().numpy().astype(np.float32) for k, v in cal_in.items()})
+        np.savez_compressed(f"{out_dir}/scores/{stem}.npz", **arrays)
+        json.dump(r, open(f"{out_dir}/{stem}.json", "w"))
+        if log:
+            log(f"{r['tag']:14s} {cfg.train_entity}->{te_name} s{cfg.seed}  fdAUROC={r.get('fd_in_auroc', float('nan')):.3f}  "
+                f"fdF1={r.get('fd_in_f1', float('nan')):.3f}  upd={st['n_updates']}  leak={st['anomaly_leak_rate']:.3f}")
+
+
+def disp2_cfgs(name):
+    """DISP2_<X>[_quick]: the plain-backbone configurations of DISP_<X>."""
+    base, cfgs = disp_cfgs(name.replace("DISP2_", "DISP_", 1))
+    return "DISP2_" + base[len("DISP_"):], [c for c in cfgs if c.tag == "dispP"]
+
+
+def run_campaign_disp2(name, worker=None, log=None):
+    base, cfgs = disp2_cfgs(name)
+    if worker: cfgs = cfgs[worker[0]::worker[1]]
+    out = f"{ROOT}/{REV}/{base}"; os.makedirs(f"{out}/scores", exist_ok=True)
+    done = failed = 0
+    for cfg in tqdm(cfgs, desc=f"{name} {worker or ''}"):
+        te = cfg.test_entity or cfg.train_entity
+        fns = [f"{out}/{cfg.tag}_{m}__{cfg.train_entity}__{te}__s{cfg.seed}.json" for m in DISP2_MODES]
+        if all(os.path.exists(f) for f in fns): done += 1; continue
+        try:
+            run_experiment_disp2(cfg, out, log=log or tqdm.write); done += 1
+        except Exception as e:
+            failed += 1; tqdm.write(f"FAILED {cfg.tag} {cfg.train_entity}->{te} s{cfg.seed}: {e!r}")
+    print(f"{name}: {done}/{len(cfgs)} trained models evaluated, {failed} failed")
+
+
+DISP2_ALL = ("DISP2_MSL", "DISP2_SMAP", "DISP2_SMD", "DISP2_shift", "DISP2_GAS", "DISP2_GAS_NH3", "DISP2_SWaT51")
+
+
+def smoke_disp2(entity="T-9", epochs=2):
+    """About a minute: one MSL channel, all four online modes, written to results_rev/smoke2/."""
+    out = f"{ROOT}/{REV}/smoke2"; os.makedirs(f"{out}/scores", exist_ok=True)
+    cfg = [c for c in disp2_cfgs("DISP2_MSL")[1] if c.train_entity == entity and c.seed == 0][0]
+    cfg.epochs = epochs; run_experiment_disp2(cfg, out)
+
+
 if __name__ == "__main__":
     import argparse
-    ap = argparse.ArgumentParser(description="Residual-dispersion and MVD campaigns")
+    ap = argparse.ArgumentParser(description="MVD revision campaigns")
     ap.add_argument("--campaign", nargs="+",
                     default=["DISP_GAS", "DISP_GAS_NH3", "DISP_SWaT51"])
     ap.add_argument("--worker", type=int, nargs=2, default=None, metavar=("K", "N"))
@@ -1004,4 +1160,5 @@ if __name__ == "__main__":
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     for nm in a.campaign:
-        (run_campaign_disp if nm.startswith("DISP") else run_campaign_rev)(nm, worker=tuple(a.worker) if a.worker else None)
+        fn = run_campaign_disp2 if nm.startswith("DISP2") else run_campaign_disp if nm.startswith("DISP") else run_campaign_rev
+        fn(nm, worker=tuple(a.worker) if a.worker else None)
