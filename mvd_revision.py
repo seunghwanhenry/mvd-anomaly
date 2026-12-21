@@ -46,6 +46,8 @@ class Config:
     segments: int = 10; seed: int = 0
     controls: int = 0             # revision R3: diagnostic control signals (MAIN variants only)
     save_scores: int = 0          # revision: save point scores (.npz) for re-thresholding without retraining
+    arch: str = "fc"              # R2 review: "fc" (MTTA) or "lstm" (LSTM encoder-decoder, whole-window reconstruction)
+    lstm_hidden: int = 128
 
 # variant presets (Table VI-style ablations + v3 mechanisms)
 VARIANTS = {
@@ -111,6 +113,35 @@ class MTTA(nn.Module):
         h = self.act(self.enc1(xt.reshape(B, -1))); z = self.act(self.enc2(h)); h = self.act(self.dec1(z))
         xb_hat = self.dec2(h).reshape(B, self.L, self.C)                                       # Eq. (11)
         return self.revin.denormalize(xb_hat, mu, sigma) if self.use_revin else xb_hat
+
+class LSTMAE(nn.Module):
+    """R2 review: LSTM encoder-decoder that reconstructs the whole window. The encoder reads the RevIN-normalized window;
+    its final state initializes the decoder, which receives the final hidden state at every step; a linear layer maps
+    each decoder output to the C channels. Same RevIN, loss, residual summaries and calibration as the FC network."""
+    def __init__(self, L, C, hidden=128, use_revin=True):
+        super().__init__()
+        self.L, self.C, self.use_revin, self.use_mask_token = L, C, use_revin, False
+        self.revin = MaskAwareRevIN(C) if use_revin else None
+        self.enc = nn.LSTM(C, hidden, 1, batch_first=True)
+        self.dec = nn.LSTM(hidden, hidden, 1, batch_first=True)
+        self.out = nn.Linear(hidden, C)                                                        # final layer (online-updated)
+    def final_layer_params(self): return list(self.out.parameters())
+    def forward(self, x, m=None):
+        if m is None: m = torch.ones_like(x)
+        if self.use_revin:
+            mu, sigma = self.revin.stats(x, m); xb = self.revin.normalize(x, mu, sigma)
+        else: xb = x
+        _, (h, c) = self.enc(xb * m)
+        y, _ = self.dec(h[-1].unsqueeze(1).expand(-1, self.L, -1).contiguous(), (h, c))
+        xb_hat = self.out(y)
+        return self.revin.denormalize(xb_hat, mu, sigma) if self.use_revin else xb_hat
+
+
+def make_model(cfg, C):
+    if getattr(cfg, "arch", "fc") == "lstm":
+        return LSTMAE(cfg.L, C, cfg.lstm_hidden, bool(cfg.revin)).to(DEVICE)
+    return MTTA(cfg.L, C, cfg.hidden, cfg.latent, bool(cfg.revin), bool(cfg.mask)).to(DEVICE)
+
 
 def offline_loss(x, x_hat, m, p_m, eps=1e-8):                                                  # Eqs. (13)-(15)
     se = (x - x_hat) ** 2
@@ -1067,7 +1098,7 @@ def online_disp2(model, x_test, y_test, cfg, cal, mode):
     return sc, sel, st
 
 
-def run_experiment_disp2(cfg, out_dir, log=print):
+def run_experiment_disp2(cfg, out_dir, log=print, modes=None):
     """Train ONE plain model, calibrate on D_val and D_cal window ends, evaluate every online mode from a copy."""
     import copy
     torch.manual_seed(cfg.seed); np.random.seed(cfg.seed)
@@ -1081,7 +1112,7 @@ def run_experiment_disp2(cfg, out_dir, log=print):
     C = tr.shape[1]; n_val = max(int(len(tr) * cfg.val_frac), cfg.L + 20)
     if len(tr) - n_val >= cfg.L + 20: x_tr, x_val = torch.as_tensor(tr[:-n_val]), torch.as_tensor(tr[-n_val:])
     else: x_tr, x_val = torch.as_tensor(tr), torch.as_tensor(tr[-(cfg.L + 20):])
-    model = MTTA(cfg.L, C, cfg.hidden, cfg.latent, bool(cfg.revin), bool(cfg.mask)).to(DEVICE)
+    model = make_model(cfg, C)
     t0 = time.time(); train_offline(model, x_tr, cfg, log=None); train_time = time.time() - t0
     n_in = max(int(len(x_tr) * cfg.val_frac), cfg.L + 20)
     cal, cal_in = slice_summaries(model, x_val, cfg.L), slice_summaries(model, x_tr[-n_in:], cfg.L)
@@ -1091,7 +1122,7 @@ def run_experiment_disp2(cfg, out_dir, log=print):
     thr_val, thr_cal = torch.quantile(fz(cal), qq).item(), torch.quantile(fz(cal_in), qq).item()
     te_name = cfg.test_entity or cfg.train_entity
     lab_end = np.asarray(lb).astype(np.int64)[cfg.L - 1:]
-    for mode in DISP2_MODES:
+    for mode in (modes or DISP2_MODES):
         stem = f"{cfg.tag}_{mode}__{cfg.train_entity}__{te_name}__s{cfg.seed}"
         sc, sel, st = online_disp2(copy.deepcopy(model), torch.as_tensor(te), lb, cfg, {"s": cal["s"], "tau0": tau0, "d_thr": d_thr}, mode)
         f = sc["a"] / tau0 + lam * sc["d"] / d_thr
@@ -1143,6 +1174,46 @@ def run_campaign_disp2(name, worker=None, log=None):
 DISP2_ALL = ("DISP2_MSL", "DISP2_SMAP", "DISP2_SMD", "DISP2_shift", "DISP2_GAS", "DISP2_GAS_NH3", "DISP2_SWaT51")
 
 
+# --- R2 review: the same residual summaries on a second reconstruction network --------------------------------------
+DISP3_SEEDS = (0, 1, 2, 3, 4)
+DISP3_ALL = ("DISP3_LSTM_MSL", "DISP3_LSTM_SMAP", "DISP3_LSTM_SMD")
+
+
+def disp3_cfgs(name):
+    """DISP3_LSTM_<X>: the DISP2_<X> configurations with the LSTM encoder-decoder, seeds 0-4."""
+    ds = name.split("_")[-1]
+    base, cfgs = disp2_cfgs(f"DISP2_{ds}")
+    out = []
+    for c in cfgs:
+        if c.seed in DISP3_SEEDS:
+            c.arch = "lstm"; c.tag = "dispL"; c.mask = 0; out.append(c)
+    return f"DISP3_LSTM_{ds}", out
+
+
+def run_campaign_disp3(name, worker=None, log=None):
+    base, cfgs = disp3_cfgs(name)
+    if worker: cfgs = cfgs[worker[0]::worker[1]]
+    out = f"{ROOT}/{REV}/{base}"; os.makedirs(f"{out}/scores", exist_ok=True)
+    done = failed = 0
+    for cfg in tqdm(cfgs, desc=f"{name} {worker or ''}"):
+        te = cfg.test_entity or cfg.train_entity
+        if os.path.exists(f"{out}/{cfg.tag}_noTTA__{cfg.train_entity}__{te}__s{cfg.seed}.json"): done += 1; continue
+        try:
+            run_experiment_disp2(cfg, out, log=log or tqdm.write, modes=("noTTA",)); done += 1
+        except Exception as e:
+            failed += 1; tqdm.write(f"FAILED {cfg.tag} {cfg.train_entity}->{te} s{cfg.seed}: {e!r}")
+    print(f"{name}: {done}/{len(cfgs)} trained models evaluated, {failed} failed")
+
+
+def pilot_disp3(ds="SMD", entity=None, epochs=None):
+    """Time one LSTM model (seed 0) on one entity; written to results_rev/pilot3/."""
+    out = f"{ROOT}/{REV}/pilot3"; os.makedirs(f"{out}/scores", exist_ok=True)
+    cfgs = disp3_cfgs(f"DISP3_LSTM_{ds}")[1]
+    cfg = [c for c in cfgs if c.seed == 0 and (entity is None or c.train_entity == entity)][0]
+    if epochs: cfg.epochs = epochs
+    t0 = time.time(); run_experiment_disp2(cfg, out, modes=("noTTA",)); return cfg.train_entity, time.time() - t0
+
+
 def smoke_disp2(entity="T-9", epochs=2):
     """About a minute: one MSL channel, all four online modes, written to results_rev/smoke2/."""
     out = f"{ROOT}/{REV}/smoke2"; os.makedirs(f"{out}/scores", exist_ok=True)
@@ -1160,5 +1231,5 @@ if __name__ == "__main__":
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     for nm in a.campaign:
-        fn = run_campaign_disp2 if nm.startswith("DISP2") else run_campaign_disp if nm.startswith("DISP") else run_campaign_rev
+        fn = run_campaign_disp3 if nm.startswith("DISP3") else run_campaign_disp2 if nm.startswith("DISP2") else run_campaign_disp if nm.startswith("DISP") else run_campaign_rev
         fn(nm, worker=tuple(a.worker) if a.worker else None)
