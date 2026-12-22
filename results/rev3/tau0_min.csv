@@ -1,0 +1,11 @@
+campaign,n_runs,tau0_min,file
+DISP2_GAS,40,5.1803552196361125e-05,dispP_gate_d__gas__gas__s2.npz
+DISP2_GAS_NH3,40,6.468293577199802e-05,dispP_gate_d__gas__gas__s8.npz
+DISP2_MSL,1080,0.0016540338983759284,dispP_gate_d__P-15__P-15__s7.npz
+DISP2_SMAP,2160,2.1786792370193098e-09,dispP_gate_d__D-13__D-13__s0.npz
+DISP2_SMD,1120,9.972353291232139e-05,dispP_gate_d__machine-2-8__machine-2-8__s2.npz
+DISP2_SWaT51,12,0.5791512727737427,dispP_gate_d__SWaT__SWaT__s2.npz
+DISP2_shift,500,9.972353291232139e-05,dispP_gate_d__machine-2-8__machine-2-9__s2.npz
+DISP3_LSTM_MSL,135,0.0019197362707927823,dispL_noTTA__P-15__P-15__s0.npz
+DISP3_LSTM_SMAP,270,1.491695829358708e-11,dispL_noTTA__D-13__D-13__s2.npz
+DISP3_LSTM_SMD,140,0.00018375067156739533,dispL_noTTA__machine-2-8__machine-2-8__s4.npz

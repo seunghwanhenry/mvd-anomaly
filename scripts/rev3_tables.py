@@ -9,7 +9,8 @@ Outputs: results_rev/rev3_analysis/T_heldout_by_dataset.csv, T_heldout_tests.csv
          T_lstm_by_dataset.csv, T_lstm_pooled_vs_fused.csv, T_lstm_vs_fc.csv, per_entity_lstm.csv
 Rules  : common evaluation window t >= 100; calibration points at least 100 steps after the slice start for every method
          (proposed: window ends from index 1 of the saved D_cal / D_val arrays); 99th percentile thresholds; normalizers from D_val.
-         Paired tests: two-sided Wilcoxon signed-rank over entities on seed-averaged values, Holm-adjusted within each family.
+         Paired tests: two-sided Wilcoxon signed-rank over entities on seed-averaged values, Holm-adjusted within each family
+         (F1: the four baselines; AUROC and AP: the four baselines and the second M2N2 online run).
 """
 import glob, json, os, re, sys
 import numpy as np, pandas as pd
@@ -83,6 +84,13 @@ bl = [json.load(open(f)) for ds in DS for f in glob.glob(os.path.join(R, "result
 if bl:
     b = pd.DataFrame(bl).rename(columns={"entity": "entity"})
     b["method"] = b["method"].map(NAMES)
+    # M2N2 online runs once per threshold. Its AUROC and AP above come from the run with the D_cal threshold;
+    # the run with the D_val threshold is added as its own row for the ranking metrics.
+    if "auroc_val_run" in b:
+        x = b[b.method == "M2N2 online"].copy(); x["method"] = "M2N2 online, D_val run"
+        x["auroc"], x["auprc"] = x["auroc_val_run"], x["auprc_val_run"]
+        for c in [c for c in x.columns if c.startswith(("cal_", "val_"))]: x[c] = np.nan
+        b = pd.concat([b, x], ignore_index=True)
     prop = proposed_rows("DISP2", "dispP", (0, 1, 2), ["a", "d", "top1", "a+d"], drop_first=True)
     prop["method"] = prop["method"].map({"a": "Last-step error a", "d": "Dispersion d", "top1": "Largest 1%", "a+d": "Fused a+d"})
     cols = ["auroc", "auprc"] + [f"{s}_{k}" for s in ("cal", "val") for k in ("f1", "precision", "recall", "fpr", "seg_recall")]
@@ -98,7 +106,7 @@ if bl:
     base_methods = [m for m in NAMES.values() if m in set(pe.method)]
     for prop_m in ("Fused a+d", "Dispersion d"):
         for col in ("val_f1", "cal_f1", "auroc", "auprc", "val_fpr", "val_recall"):
-            fam = [(bm, paired(pe, prop_m, bm, col)) for bm in base_methods]
+            fam = [(bm, paired(pe, prop_m, bm, col)) for bm in base_methods + (["M2N2 online, D_val run"] if col in ("auroc", "auprc") and "M2N2 online, D_val run" in set(pe.method) else [])]
             adj = holm([r["p"] for _, r in fam])
             for (bm, r), pa in zip(fam, adj): tests.append({"proposed": prop_m, "baseline": bm, "metric": col, **r, "p_holm": pa})
     # proposed variants against each other under D_val
